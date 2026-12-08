@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .eye_scorer import to_luminance
-from .patches import channel_vector_to_patch, patch_to_channel_vector
+from .patches import get_seam_endpoints, set_seam
 from .registration import points_in_hull, project_points
 from .session import EmpressError
 
@@ -428,9 +428,11 @@ def _draw_serif_tag(
     bottom_guard: int,
     align: str = "center",
     valign: str = "center",
+    fill: tuple[int, int, int] = (255, 255, 255),
+    stroke_width: int = 1,
 ) -> None:
     lines = text.lower().splitlines()
-    bboxes = [draw.textbbox((0, 0), ln, font=font, stroke_width=1) for ln in lines]
+    bboxes = [draw.textbbox((0, 0), ln, font=font, stroke_width=stroke_width) for ln in lines]
     tw = max(b[2] - b[0] for b in bboxes)
     line_hs = [b[3] - b[1] for b in bboxes]
     line_gap = 2
@@ -463,10 +465,10 @@ def _draw_serif_tag(
         draw.text(
             (lx, cy - b[1]),
             ln,
-            fill=(255, 255, 255),
+            fill=fill,
             font=font,
-            stroke_width=1,
-            stroke_fill=(0, 0, 0),
+            stroke_width=stroke_width,
+            stroke_fill=(0, 0, 0) if stroke_width > 0 else None,
         )
         cy += lh + line_gap
 
@@ -606,6 +608,47 @@ def render_wall_overlay(
     return base
 
 
+def render_clean_seam_numbers_overlay(
+    layout: dict[str, Any],
+    inspection: dict[str, Any],
+    *,
+    bg_level: int = 160,
+    text_level: int = 184,
+    font_size: int = 10,
+) -> np.ndarray:
+    """Render clean flat gray wall with only pale-gray no-stroke seam IDs nearby for naked-eye review."""
+    w, h = int(layout["width"]), int(layout["height"])
+    img = Image.new("RGB", (w, h), (int(bg_level), int(bg_level), int(bg_level)))
+    draw = ImageDraw.Draw(img)
+    mono = load_font("mono", size=font_size)
+    fill = (int(text_level), int(text_level), int(text_level))
+    seam_records = inspection.get("seams", {})
+
+    for seam in layout["seams"]:
+        sid = seam["id"]
+        rec = seam_records.get(sid)
+        if not rec or not rec.get("valid"):
+            continue
+        pos = int(seam["pos"])
+        start = int(seam["start"])
+        span = int(seam["span"])
+        offset = 14
+        if seam["axis"] == "v":
+            ty = start + span // 2
+            if pos + 44 <= w:
+                _draw_serif_tag(draw, pos + offset, ty, sid, mono, width=w, height=h, bottom_guard=4, align="left", valign="center", fill=fill, stroke_width=0)
+            else:
+                _draw_serif_tag(draw, pos - offset, ty, sid, mono, width=w, height=h, bottom_guard=4, align="right", valign="center", fill=fill, stroke_width=0)
+        else:
+            tx = start + span // 2
+            above = (int(sid) % 2 == 0)
+            if above and pos - offset - 16 >= 2:
+                _draw_serif_tag(draw, tx, pos - offset, sid, mono, width=w, height=h, bottom_guard=4, align="center", valign="bottom", fill=fill, stroke_width=0)
+            else:
+                _draw_serif_tag(draw, tx, pos + offset, sid, mono, width=w, height=h, bottom_guard=4, align="center", valign="top", fill=fill, stroke_width=0)
+    return np.asarray(img, dtype=np.uint8)
+
+
 class UniformStepper:
     """Calibration-free sign-flip binary-search controller operating on uniform seam values only."""
 
@@ -640,21 +683,19 @@ class UniformStepper:
         bound: float = 0.25,
         polarity_warn_jump: float = 0.005,
     ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-        """Compute next uniform patch by binary-search sign-flip without gain calibration."""
+        """Compute next uniform patch by binary-search sign-flip without gain calibration.
+
+        Operates per inspected seam so uninspected seams and manual fields outside the view
+        stay completely untouched.
+        """
         next_state = copy.deepcopy(state) if state else cls.empty_state(layout, initial_step=initial_step)
         next_state["pass_index"] = int(next_state.get("pass_index", 0)) + 1
 
-        cur_vec = patch_to_channel_vector(
-            current_patch,
-            layout,
-            allow_horizontal_gradient=False,
-            allow_vertical_gradient=False,
-        )
         seam_records = inspection.get("seams", {})
-        next_vec = list(cur_vec)
+        next_patch = copy.deepcopy(current_patch)
         rows: list[dict[str, Any]] = []
 
-        for idx, seam in enumerate(layout["seams"]):
+        for seam in layout["seams"]:
             sid = seam["id"]
             rec = seam_records.get(sid)
             sstate = next_state["seams"].setdefault(
@@ -668,10 +709,11 @@ class UniformStepper:
                     "converged": False,
                 },
             )
-            old_val = float(cur_vec[idx])
             if not rec or not rec.get("valid"):
                 continue
 
+            pairs = get_seam_endpoints(current_patch, seam)
+            old_val = float(0.25 * (pairs[0][0] + pairs[0][1] + pairs[1][0] + pairs[1][1]))
             verdict = rec["verdict"]
             contrast = float(rec["contrast"])
             step_size = float(sstate["step_size"])
@@ -694,6 +736,7 @@ class UniformStepper:
                 note = "polarity_warn"
             elif verdict == "flat":
                 delta = 0.0
+                sstate["step_size"] = max(step_size * 0.5, float(min_step))
                 sstate["converged"] = True
                 note = "hold_flat"
             else:
@@ -714,7 +757,16 @@ class UniformStepper:
             if abs(new_val) >= float(bound) - 1e-6 and abs(delta) > 0:
                 note = (note + " bound").strip()
 
-            next_vec[idx] = new_val
+            has_grad = abs(pairs[0][0] - pairs[0][1]) > 1e-5 or abs(pairs[1][0] - pairs[1][1]) > 1e-5
+            if abs(actual_delta) > 1e-9 or (verdict != "flat" and has_grad):
+                next_patch = set_seam(
+                    next_patch,
+                    seam,
+                    new_val,
+                    new_val,
+                    allow_horizontal_gradient=False,
+                )
+
             sstate["last_verdict"] = verdict
             sstate["last_delta"] = actual_delta
             sstate["last_contrast"] = contrast
@@ -736,11 +788,4 @@ class UniformStepper:
                 }
             )
 
-        next_patch = channel_vector_to_patch(
-            current_patch,
-            next_vec,
-            layout,
-            allow_horizontal_gradient=False,
-            allow_vertical_gradient=False,
-        )
         return next_state, next_patch, rows

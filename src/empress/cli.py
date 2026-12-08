@@ -21,7 +21,7 @@ from .canvas import build_canvas_transport
 from .eye_scorer import EyeScorer, bands_to_signed_channels, render_eye_overlay, to_luminance
 from .helios import HeliosClient, apply_patch, ensure_hdcp_none, inspect_hdmi_hdcp, save_baseline
 from .layout import candidate_layout_from_helios, normalize_layout, verify_inventory
-from .patches import patches_equal, snapshot_seams
+from .patches import get_seam_endpoints, patches_equal, snapshot_seams, zero_patch
 from .patterns import generate_pattern_pack
 from .registration import register_locator, render_registration_overlay
 from .runner import LiveBackend, SyntheticBackend, UnattendedEyeRunner
@@ -33,6 +33,7 @@ from .uniform_meter import (
     fit_tone_lut,
     measure_vertical_geometry,
     merge_eye_and_geometry,
+    render_clean_seam_numbers_overlay,
     render_ticker_frame,
     render_wall_overlay,
 )
@@ -576,6 +577,12 @@ def cmd_inspect_seams(args: argparse.Namespace) -> None:
             with HeliosClient.from_config(cfg) as client:
                 build_canvas_transport(cfg, helios_client=client).show(overlay_path)
 
+    if args.examine_overlay:
+        exam_img = render_clean_seam_numbers_overlay(layout, inspection, bg_level=160, text_level=184, font_size=10)
+        ex_path = Path(args.examine_overlay)
+        ex_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(exam_img).save(ex_path)
+
     counts = {"too_bright": 0, "too_dark": 0, "flat": 0}
     for rec in inspection["seams"].values():
         if rec.get("valid") and rec.get("verdict") in counts:
@@ -584,6 +591,7 @@ def cmd_inspect_seams(args: argparse.Namespace) -> None:
         {
             "output_json": str(args.output_json) if args.output_json else None,
             "wall_overlay": str(overlay_path) if overlay_path else None,
+            "examine_overlay": str(args.examine_overlay) if args.examine_overlay else None,
             "covered_count": inspection["covered_count"],
             "valid_count": inspection["valid_count"],
             "eye_rms": inspection["eye_rms"],
@@ -680,6 +688,192 @@ def cmd_step_uniform(args: argparse.Namespace) -> None:
             "seams_held": sum(1 for r in rows if abs(r["delta"]) <= 1e-7),
             "output_patch": str(args.output_patch),
             "applied": applied,
+        }
+    )
+
+
+def cmd_converge_uniform(args: argparse.Namespace) -> None:
+    """Single-stream low-jitter calibration & uniform sign-flip convergence to flat + examine overlay."""
+    _require_live(args)
+    cfg = read_json(args.config)
+    session = Session(args.session)
+    layout = normalize_layout(read_json(args.layout))
+    mapping = read_json(args.map)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pat_dir = Path(args.patterns_dir)
+    max_motion = max(float(cfg["camera"].get("motion_max_fraction", 0.01)), 0.01)
+
+    uvc = UVCController(cfg["camera"].get("device_name", "4K UVC Camera"), cfg["camera"].get("uvc_util"))
+    if int(args.min_zoom) > 0 and int(uvc.get("zoom-abs")) < int(args.min_zoom):
+        raise EmpressError(f"Camera zoom-abs={uvc.get('zoom-abs')} < min_zoom={args.min_zoom}; aim camera first")
+    if str(uvc.get("auto-focus")).lower() != "false":
+        uvc.set("auto-focus", "false", settle_seconds=0.2)
+    if int(uvc.get("focus-abs")) != int(args.focus_abs):
+        uvc.set("focus-abs", int(args.focus_abs), settle_seconds=0.8)
+    if int(uvc.get("exposure-time-abs")) != int(args.exposure):
+        uvc.set("exposure-time-abs", int(args.exposure), settle_seconds=0.3)
+    if int(uvc.get("iris-abs")) != int(args.iris):
+        uvc.set("iris-abs", int(args.iris), settle_seconds=0.3)
+
+    with HeliosClient.from_config(cfg) as client:
+        ensure_hdcp_none(client)
+        st = client.get_state()
+        if st.get("dev", {}).get("ingest", {}).get("input") != "hdmi":
+            client.set_state({"dev": {"ingest": {"input": "hdmi"}}})
+            st = client.get_state()
+        canvas = build_canvas_transport(cfg, helios_client=client)
+
+        cur_patch = snapshot_seams(st)
+        if args.clear_first:
+            zp = zero_patch(cur_patch)
+            if not patches_equal(cur_patch, zp):
+                cur_patch = apply_patch(
+                    session,
+                    client,
+                    layout,
+                    zp,
+                    endpoint_bound=float(args.bound),
+                    live=True,
+                    settle_seconds=float(cfg["control"].get("settle_seconds", 0.6)),
+                )
+        atomic_write_json(out_dir / "pass0-patch.json", cur_patch)
+
+        with UVCStream(cfg["camera"], log_path=out_dir / "camera.log") as stream:
+            if args.black_image and Path(args.black_image).exists():
+                black_rgb = _load_image(args.black_image)
+            else:
+                canvas.show(pat_dir / "black.png")
+                time.sleep(float(args.settle_seconds))
+                black_rgb, _ = _capture_stable(stream, min(int(args.frames), 60), max_motion)
+                if float(black_rgb.mean()) > 25.0:
+                    raise EmpressError(f"Black capture mean too bright ({black_rgb.mean():.1f})")
+                _save_u16_png(out_dir / "black.png", black_rgb)
+
+            if args.tone_lut and Path(args.tone_lut).exists():
+                tone_lut = read_json(args.tone_lut)
+            else:
+                h, w = black_rgb.shape[:2]
+                blk_lum = float(to_luminance(black_rgb)[int(0.2 * h) : int(0.8 * h), int(0.2 * w) : int(0.8 * w)].mean())
+                samples: list[tuple[int, float]] = [(0, blk_lum)]
+                for lvl, fname in [(64, "gray64.png"), (112, "gray112.png"), (160, "gray160.png"), (208, "gray208.png"), (240, "gray240.png")]:
+                    p = pat_dir / fname
+                    if not p.exists():
+                        continue
+                    canvas.show(p)
+                    time.sleep(1.0)
+                    if int(args.discard_frames) > 0:
+                        stream.capture(min(int(args.discard_frames), 15))
+                    g_rgb, _ = _capture_stable(stream, 20, max_motion)
+                    g_lum = float(to_luminance(g_rgb)[int(0.2 * h) : int(0.8 * h), int(0.2 * w) : int(0.8 * w)].mean())
+                    if float(g_rgb.max()) < 252.0:
+                        samples.append((lvl, g_lum))
+                tone_lut = fit_tone_lut(samples, gamma=2.2)
+                atomic_write_json(out_dir / "tone-lut.json", tone_lut)
+
+            scorer = DenseUniformScorer(mapping, layout)
+            gray_pat = pat_dir / "gray160.png"
+
+            def _capture_gray() -> np.ndarray:
+                canvas.show(gray_pat)
+                time.sleep(float(args.settle_seconds))
+                if int(args.discard_frames) > 0:
+                    stream.capture(int(args.discard_frames))
+                rgb, _ = _capture_stable(stream, int(args.frames), max_motion)
+                return rgb
+
+            rgb0a = _capture_gray()
+            rgb0b, _ = _capture_stable(stream, int(args.frames), max_motion)
+            insp0a = scorer.score(rgb0a, black_rgb=black_rgb, tone_lut=tone_lut, target_contrast=float(args.target_contrast), deadband=float(args.deadband))
+            insp0b = scorer.score(rgb0b, black_rgb=black_rgb, tone_lut=tone_lut, target_contrast=float(args.target_contrast), deadband=float(args.deadband))
+            diffs = [
+                abs(float(insp0a["seams"][sid]["contrast"]) - float(insp0b["seams"][sid]["contrast"]))
+                for sid, r in insp0b["seams"].items()
+                if r.get("valid")
+            ]
+            rep_mean = float(np.mean(diffs)) if diffs else 0.0
+            rep_max = float(np.max(diffs)) if diffs else 0.0
+            if rep_mean > float(args.max_repeat_diff):
+                raise EmpressError(
+                    f"Repeatability check failed: mean_abs_diff={rep_mean * 100.0:.4f}% > {float(args.max_repeat_diff) * 100.0:.4f}%"
+                )
+
+            insp = insp0b
+            final_rgb = rgb0b
+            atomic_write_json(out_dir / "pass0-inspection.json", insp)
+            step_state = None
+            final_pass = 0
+            for k in range(1, int(args.max_passes) + 1):
+                step_state, next_patch, rows = UniformStepper.propose_step(
+                    step_state,
+                    insp,
+                    cur_patch,
+                    layout,
+                    initial_step=float(args.initial_step),
+                    min_step=float(args.min_step),
+                    bound=float(args.bound),
+                )
+                stepped = sum(1 for r in rows if abs(r["delta"]) > 1e-7)
+                if stepped == 0:
+                    break
+                cur_patch = apply_patch(
+                    session,
+                    client,
+                    layout,
+                    next_patch,
+                    endpoint_bound=float(args.bound),
+                    live=True,
+                    settle_seconds=float(cfg["control"].get("settle_seconds", 0.6)),
+                )
+                atomic_write_json(out_dir / f"pass{k}-patch.json", cur_patch)
+                atomic_write_json(out_dir / "stepper-state.json", step_state)
+
+                final_rgb = _capture_gray()
+                insp = scorer.score(
+                    final_rgb,
+                    black_rgb=black_rgb,
+                    tone_lut=tone_lut,
+                    target_contrast=float(args.target_contrast),
+                    deadband=float(args.deadband),
+                )
+                atomic_write_json(out_dir / f"pass{k}-inspection.json", insp)
+                final_pass = k
+
+                if float(args.overlay_pop_seconds) > 0:
+                    ov = render_wall_overlay(layout, insp, bg_level=140, ticker_text=None)
+                    ov_p = out_dir / f"pass{k}-color-overlay.png"
+                    Image.fromarray(ov).save(ov_p)
+                    canvas.show(ov_p)
+                    time.sleep(float(args.overlay_pop_seconds))
+
+                valid_rows = [r for r in insp["seams"].values() if r.get("valid")]
+                if all(r["verdict"] == "flat" for r in valid_rows):
+                    break
+
+        _save_u16_png(out_dir / "final-gray.png", final_rgb)
+        Image.fromarray(np.clip(final_rgb, 0, 255).astype(np.uint8)).save(out_dir / "final-gray-preview.png")
+        exam_img = render_clean_seam_numbers_overlay(
+            layout, insp, bg_level=int(args.examine_bg), text_level=int(args.examine_text), font_size=10
+        )
+        exam_path = out_dir / "final-examine-overlay.png"
+        Image.fromarray(exam_img).save(exam_path)
+        canvas.show(exam_path)
+
+    smap = {s["id"]: s for s in layout["seams"]}
+    valid = [r for r in insp["seams"].values() if r.get("valid")]
+    h_vals = [get_seam_endpoints(cur_patch, smap[r["seam_id"]])[0][0] for r in valid]
+    _emit(
+        {
+            "final_pass": final_pass,
+            "repeatability_mean_diff": rep_mean,
+            "repeatability_max_diff": rep_max,
+            "valid_count": insp["valid_count"],
+            "eye_rms": insp["eye_rms"],
+            "flat": sum(1 for r in valid if r["verdict"] == "flat"),
+            "too_bright": sum(1 for r in valid if r["verdict"] == "too_bright"),
+            "too_dark": sum(1 for r in valid if r["verdict"] == "too_dark"),
+            "helios_range": [float(min(h_vals)), float(max(h_vals))] if h_vals else None,
+            "examine_overlay": str(exam_path),
         }
     )
 
@@ -846,6 +1040,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-ticker", action="store_true")
     p.add_argument("--output-json")
     p.add_argument("--wall-overlay")
+    p.add_argument("--examine-overlay", help="Optional color-free gray + pale seam number examination overlay path")
     p.add_argument("--show-overlay", action="store_true", help="Display rendered overlay on wall after measuring (requires --live)")
     p.add_argument("--config")
     p.add_argument("--session")
@@ -884,6 +1079,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--session")
     p.add_argument("--live", action="store_true")
     p.set_defaults(func=cmd_step_uniform)
+
+    p = sub.add_parser("converge-uniform", help="Run single-stream low-jitter uniform convergence to flat + examine overlay")
+    p.add_argument("--config", required=True)
+    p.add_argument("--session", required=True)
+    p.add_argument("--layout", required=True)
+    p.add_argument("--map", required=True)
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--patterns-dir", required=True)
+    p.add_argument("--tone-lut")
+    p.add_argument("--black-image")
+    p.add_argument("--focus-abs", type=int, default=2772)
+    p.add_argument("--exposure", type=int, default=2)
+    p.add_argument("--iris", type=int, default=4)
+    p.add_argument("--min-zoom", type=int, default=0)
+    p.add_argument("--frames", type=int, default=90)
+    p.add_argument("--settle-seconds", type=float, default=1.8)
+    p.add_argument("--discard-frames", type=int, default=30)
+    p.add_argument("--target-contrast", type=float, default=0.0)
+    p.add_argument("--deadband", type=float, default=0.0018)
+    p.add_argument("--initial-step", type=float, default=0.03)
+    p.add_argument("--min-step", type=float, default=0.001)
+    p.add_argument("--bound", type=float, default=0.25)
+    p.add_argument("--max-passes", type=int, default=12)
+    p.add_argument("--overlay-pop-seconds", type=float, default=0.5)
+    p.add_argument("--max-repeat-diff", type=float, default=0.0015)
+    p.add_argument("--clear-first", action="store_true")
+    p.add_argument("--examine-bg", type=int, default=160)
+    p.add_argument("--examine-text", type=int, default=184)
+    p.add_argument("--live", action="store_true")
+    p.set_defaults(func=cmd_converge_uniform)
 
     return ap
 

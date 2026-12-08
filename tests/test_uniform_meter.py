@@ -7,12 +7,15 @@ import unittest
 import cv2
 import numpy as np
 
+from empress.cli import build_parser
 from empress.layout import normalize_layout
 from empress.patches import (
     SEAM_FIELDS,
     channel_definitions,
     channel_vector_to_patch,
+    get_seam_endpoints,
     patch_to_channel_vector,
+    set_seam,
 )
 from empress.patterns import generate_locator_pattern
 from empress.registration import register_locator
@@ -21,6 +24,7 @@ from empress.uniform_meter import (
     UniformStepper,
     apply_tone_lut,
     fit_tone_lut,
+    render_clean_seam_numbers_overlay,
     render_ticker_frame,
     render_wall_overlay,
 )
@@ -165,3 +169,93 @@ class UniformMeterTests(unittest.TestCase):
         ov_tick2 = render_ticker_frame(ov, "all rectangles owe me obedience", offset_px=25)
         self.assertTrue(np.any(ov_tick2[-20:, :, :] != ov[-20:, :, :]))
         self.assertTrue(np.array_equal(ov_tick2[:-24], ov[:-24]))
+
+    def test_stepper_preserves_uninspected_vertical_gradients_and_flattens_stepped(self) -> None:
+        layout = _layout_4x2()
+        v_seams = [s for s in layout["seams"] if s["axis"] == "v"]
+        stepped_seam = v_seams[0]
+        uninspected_seam = v_seams[1]
+
+        patch0 = _zero_patch(layout)
+        # Put manual vertical gradients on both vertical seams
+        patch0 = set_seam(patch0, stepped_seam, -0.02, -0.06, allow_horizontal_gradient=False)
+        patch0 = set_seam(patch0, uninspected_seam, -0.05, -0.09, allow_horizontal_gradient=False)
+
+        inspection = {
+            "seams": {
+                stepped_seam["id"]: {
+                    "valid": True,
+                    "verdict": "too_bright",
+                    "contrast": 0.02,
+                    "agreement": "eye_only",
+                },
+                uninspected_seam["id"]: {
+                    "valid": False,
+                    "covered": False,
+                },
+            }
+        }
+        _, patch1, rows = UniformStepper.propose_step(
+            None, inspection, patch0, layout, initial_step=0.03, bound=0.25
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["old"], -0.04, places=5)
+        self.assertAlmostEqual(rows[0]["new"], -0.07, places=5)
+
+        # Stepped seam becomes uniform (ld=rd=0) at new_val=-0.07
+        stepped_pairs = get_seam_endpoints(patch1, stepped_seam)
+        for s0, s1 in stepped_pairs:
+            self.assertAlmostEqual(s0, -0.07, places=5)
+            self.assertAlmostEqual(s1, -0.07, places=5)
+
+        # Uninspected seam keeps its exact manual vertical gradient untouched
+        untouched_pairs = get_seam_endpoints(patch1, uninspected_seam)
+        for s0, s1 in untouched_pairs:
+            self.assertAlmostEqual(s0, -0.05, places=5)
+            self.assertAlmostEqual(s1, -0.09, places=5)
+
+    def test_clean_examine_overlay_flat_step_damping_and_cli_parser(self) -> None:
+        layout = _layout_4x2()
+        seams = {s["id"]: {"valid": True, "covered": True, "verdict": "flat", "contrast": 0.0} for s in layout["seams"]}
+        img = render_clean_seam_numbers_overlay(layout, {"seams": seams}, bg_level=160, text_level=184, font_size=10)
+        self.assertEqual(img.shape, (layout["height"], layout["width"], 3))
+        # Physical seam pixels stay flat 160; entire image is purely gray (R == G == B)
+        self.assertTrue(np.all(img[96, 192] == 160))
+        self.assertTrue(np.array_equal(img[:, :, 0], img[:, :, 1]))
+        self.assertTrue(np.array_equal(img[:, :, 1], img[:, :, 2]))
+        self.assertEqual(int(img.min()), 160)
+        self.assertGreater(int(img.max()), 160)
+        self.assertLessEqual(int(img.max()), 184)
+
+        # Flat verdict halves step_size (bounded below by min_step) so subsequent nudges are fine
+        sid = layout["seams"][0]["id"]
+        patch0 = _zero_patch(layout)
+        st1, _, _ = UniformStepper.propose_step(
+            None, {"seams": seams}, patch0, layout, initial_step=0.03, min_step=0.001, bound=0.25
+        )
+        self.assertAlmostEqual(st1["seams"][sid]["step_size"], 0.015, places=6)
+
+        args = build_parser().parse_args(
+            [
+                "converge-uniform",
+                "--config",
+                "c.json",
+                "--session",
+                "s",
+                "--layout",
+                "l.json",
+                "--map",
+                "m.json",
+                "--output-dir",
+                "out",
+                "--patterns-dir",
+                "pats",
+                "--live",
+            ]
+        )
+        self.assertEqual(args.command, "converge-uniform")
+        self.assertEqual(args.exposure, 2)
+        self.assertEqual(args.iris, 4)
+        self.assertEqual(args.focus_abs, 2772)
+        self.assertEqual(args.frames, 90)
+        self.assertAlmostEqual(args.deadband, 0.0018)
