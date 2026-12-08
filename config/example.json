@@ -1,0 +1,51 @@
+{
+  "helios": {
+    "host": "192.168.0.51",
+    "ws": "ws://192.168.0.51/api/v1/data/rpc/websocket",
+    "http": "http://192.168.0.51",
+    "node": "node",
+    "timeout_seconds": 8.0
+  },
+  "camera": {
+    "ffmpeg": "ffmpeg",
+    "device_name": "4K UVC Camera",
+    "width": 3840,
+    "height": 2160,
+    "fps": 30,
+    "pixel_format": "uyvy422",
+    "warmup_frames": 30,
+    "skip_frames": 12,
+    "timeout_seconds": 25.0,
+    "motion_guard": true,
+    "motion_max_fraction": 0.005,
+    "uvc_util": "/Users/bta/Documents/empresssss/bin/uvc-util"
+  },
+  "canvas": {
+    "mode": "remote",
+    "remote_url": "http://127.0.0.1:8770",
+    "allow_renderers": ["192.168.0.3"],
+    "token_env": "EMPRESS_CANVAS_TOKEN",
+    "still_settle_seconds": 8.0,
+    "ack_timeout_seconds": 10.0
+  },
+  "control": {
+    "endpoint_bound": 0.15,
+    "residual_bound": 0.15,
+    "allow_horizontal_gradient": false,
+    "initial_power": 0.04,
+    "min_power": 0.0025,
+    "probe_amp": 0.04,
+    "passes": 12,
+    "repeats": 2,
+    "capture_frames": 30,
+    "settle_seconds": 0.6,
+    "occlusion_drop_threshold": 0.15,
+    "occlusion_max_area_fraction": 0.05
+  },
+  "views": [
+    {
+      "name": "main",
+      "ptz": null
+    }
+  ]
+}

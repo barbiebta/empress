@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Empress HDMI Pattern Output</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 10;
+      padding: 8px 12px;
+      font: 500 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(18, 18, 18, 0.9);
+      color: #d7f5e0;
+      border: 1px solid #3c5a45;
+      border-radius: 6px;
+    }
+    #hud.err {
+      color: #ffd4d4;
+      border-color: #9e3d3d;
+    }
+    button {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      z-index: 10;
+      padding: 10px 14px;
+      font: 600 14px system-ui, sans-serif;
+      background: rgba(25, 25, 25, 0.9);
+      color: #fff;
+      border: 1px solid #666;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    body:fullscreen #hud,
+    body:fullscreen button {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="frame"></canvas>
+  <div id="hud">Connected · waiting for pattern</div>
+  <button id="fs-btn" onclick="document.body.requestFullscreen()">Fullscreen on HDMI display</button>
+  <script>
+    const RENDER_TOKEN = "__TOKEN__";
+    const canvas = document.getElementById("frame");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const hud = document.getElementById("hud");
+    let activeRevision = -1;
+    let busy = false;
+
+    function setHud(text, isErr = false) {
+      hud.textContent = text;
+      hud.className = isErr ? "err" : "";
+    }
+
+    async function poll() {
+      if (busy) return;
+      busy = true;
+      try {
+        const statusResp = await fetch("/status", { cache: "no-store" });
+        if (!statusResp.ok) {
+          setHud(`Status HTTP ${statusResp.status}`, true);
+          return;
+        }
+        const status = await statusResp.json();
+        if (!status.revision) {
+          const dpr = window.devicePixelRatio || 1;
+          const w = Math.round(window.innerWidth * dpr);
+          const h = Math.round(window.innerHeight * dpr);
+          setHud(`Connected · waiting for pattern · canvas ${w}x${h} (DPR ${dpr})`);
+          return;
+        }
+        if (status.revision === activeRevision) return;
+
+        const frameResp = await fetch("/frame", { cache: "no-store" });
+        if (!frameResp.ok) {
+          setHud(`Frame HTTP ${frameResp.status}`, true);
+          return;
+        }
+        const blob = await frameResp.blob();
+        const bitmap = await createImageBitmap(blob);
+
+        const dpr = window.devicePixelRatio || 1;
+        const w = Math.round(window.innerWidth * dpr);
+        const h = Math.round(window.innerHeight * dpr);
+        canvas.width = w;
+        canvas.height = h;
+        canvas.style.width = window.innerWidth + "px";
+        canvas.style.height = window.innerHeight + "px";
+
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, w, h);
+
+        let error = null;
+        if (bitmap.width > w || bitmap.height > h) {
+          error = `Pattern ${bitmap.width}x${bitmap.height} exceeds canvas ${w}x${h}`;
+          setHud(error, true);
+        } else {
+          ctx.drawImage(bitmap, 0, 0);
+          setHud(`Rev ${status.revision} · ${bitmap.width}x${bitmap.height} · canvas ${w}x${h} (DPR ${dpr})`);
+        }
+
+        await new Promise((r) => requestAnimationFrame(r));
+        await new Promise((r) => requestAnimationFrame(r));
+
+        await fetch("/ack", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Renderer": RENDER_TOKEN
+          },
+          body: JSON.stringify({
+            revision: status.revision,
+            error,
+            canvas: [w, h],
+            pattern: [bitmap.width, bitmap.height],
+            devicePixelRatio: dpr,
+            fullscreen: Boolean(document.fullscreenElement),
+            visible: document.visibilityState === "visible"
+          })
+        });
+        activeRevision = status.revision;
+        bitmap.close();
+      } catch (err) {
+        setHud(`Disconnected: ${err && err.message ? err.message : err}`, true);
+      } finally {
+        busy = false;
+      }
+    }
+
+    setInterval(() => poll().catch(() => {}), 100);
+    window.addEventListener("resize", () => { activeRevision = -1; });
+    document.addEventListener("visibilitychange", () => { activeRevision = -1; });
+    document.addEventListener("fullscreenchange", () => { activeRevision = -1; });
+  </script>
+</body>
+</html>
