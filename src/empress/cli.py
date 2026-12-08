@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import cv2
 from PIL import Image
 
 from .broadcaster import serve_forever
 from .camera import UVCController, UVCStream, enumerate_avfoundation_video
 from .canvas import build_canvas_transport
-from .eye_scorer import EyeScorer, bands_to_signed_channels, render_eye_overlay
+from .eye_scorer import EyeScorer, bands_to_signed_channels, render_eye_overlay, to_luminance
 from .helios import HeliosClient, apply_patch, ensure_hdcp_none, inspect_hdmi_hdcp, save_baseline
 from .layout import candidate_layout_from_helios, normalize_layout, verify_inventory
 from .patches import patches_equal, snapshot_seams
@@ -25,13 +26,59 @@ from .patterns import generate_pattern_pack
 from .registration import register_locator, render_registration_overlay
 from .runner import LiveBackend, SyntheticBackend, UnattendedEyeRunner
 from .session import EmpressError, Session, atomic_write_json, read_json
+from .uniform_meter import (
+    DEFAULT_TICKER_TEXT,
+    DenseUniformScorer,
+    UniformStepper,
+    fit_tone_lut,
+    measure_vertical_geometry,
+    merge_eye_and_geometry,
+    render_ticker_frame,
+    render_wall_overlay,
+)
 
 
 def _load_image(path: str | Path) -> np.ndarray:
     p = Path(path)
     if p.suffix == ".npz":
         return np.load(p)["mean"]
-    return np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
+    raw = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        return np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
+    if raw.ndim == 2:
+        rgb = np.stack([raw, raw, raw], axis=-1)
+    elif raw.shape[2] >= 3:
+        rgb = cv2.cvtColor(raw[:, :, :3], cv2.COLOR_BGR2RGB)
+    else:
+        raise EmpressError(f"Unsupported image channels {raw.shape} in {p}")
+    arr = rgb.astype(np.float32)
+    return (arr / 256.0) if rgb.dtype == np.uint16 else arr
+
+
+def _save_u16_png(path: Path, rgb: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    u16_bgr = cv2.cvtColor(np.clip(rgb * 256.0, 0, 65535).astype(np.uint16), cv2.COLOR_RGB2BGR)
+    if not cv2.imwrite(str(path), u16_bgr):
+        raise EmpressError(f"Failed to write 16-bit PNG: {path}")
+
+
+def _capture_stable(
+    stream: UVCStream,
+    frames: int,
+    max_motion: float,
+    attempts: int = 3,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    last_motion = None
+    for _ in range(max(1, attempts)):
+        rgb, meta = stream.capture(frames)
+        mot = meta.get("motion_max_fraction")
+        if mot is None or float(mot) <= max_motion:
+            return rgb, meta
+        last_motion = float(mot)
+        time.sleep(0.3)
+    raise EmpressError(
+        f"Camera capture exceeded motion limit ({last_motion:.4f} > {max_motion:.4f}) after {attempts} attempts"
+    )
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -366,6 +413,277 @@ def cmd_probe_ldm(args: argparse.Namespace) -> None:
     )
 
 
+def _parse_region(spec: str | None) -> tuple[float, float, float, float] | None:
+    if not spec:
+        return None
+    parts = [float(x.strip()) for x in spec.split(",")]
+    if len(parts) != 4:
+        raise EmpressError(f"--region expects x0,y0,x1,y1, got {spec!r}")
+    return (parts[0], parts[1], parts[2], parts[3])
+
+
+def cmd_fit_tone_lut(args: argparse.Namespace) -> None:
+    samples: list[tuple[int, float]] = []
+    for item in args.sample:
+        if ":" not in item:
+            raise EmpressError(f"--sample expects GRAY_LEVEL:IMAGE_PATH, got {item!r}")
+        level_str, img_path = item.split(":", 1)
+        lum = to_luminance(_load_image(img_path))
+        h, w = lum.shape
+        crop = lum[int(0.2 * h) : int(0.8 * h), int(0.2 * w) : int(0.8 * w)]
+        samples.append((int(level_str), float(crop.mean())))
+    lut = fit_tone_lut(samples, gamma=float(args.gamma))
+    atomic_write_json(args.output, lut)
+    _emit({"output": str(args.output), **lut})
+
+
+def cmd_inspect_seams(args: argparse.Namespace) -> None:
+    layout = normalize_layout(read_json(args.layout))
+    region = _parse_region(args.region)
+    tone_lut = read_json(args.tone_lut) if args.tone_lut else None
+    ticker_text = None if args.no_ticker else args.ticker
+
+    if args.live:
+        if not args.config or not args.session:
+            raise EmpressError("Live inspect-seams requires --config and --session")
+        cfg = read_json(args.config)
+        session = Session(args.session)
+        out_dir = session.path("inspect")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        settle_s = max(float(cfg["control"].get("settle_seconds", 0.6)), 1.2)
+        max_motion = max(float(cfg["camera"].get("motion_max_fraction", 0.01)), 0.01)
+        frames = int(cfg["control"].get("capture_frames", 20))
+        uvc = UVCController(cfg["camera"].get("device_name", "4K UVC Camera"), cfg["camera"].get("uvc_util"))
+        base_focus = int(args.defocus_abs) if args.defocus_abs is not None else int(uvc.get("focus-abs"))
+
+        with HeliosClient.from_config(cfg) as client:
+            canvas = build_canvas_transport(cfg, helios_client=client)
+            with UVCStream(cfg["camera"], log_path=out_dir / "camera.log") as stream:
+                # Hide overlays strictly during measurement: show black -> locator -> gray pattern
+                black_p = args.black_pattern or str(session.path("patterns", "black.png"))
+                loc_p = args.locator_pattern or str(session.path("patterns", "locator.png"))
+                gray_p = args.gray_pattern or str(session.path("patterns", "gray160.png"))
+                pat_json = read_json(args.pattern_json or str(session.path("patterns", "locator.json")))
+
+                uvc.set("auto-focus", "false", settle_seconds=0.2)
+                uvc.set("focus-abs", base_focus, settle_seconds=0.8)
+                canvas.show(black_p)
+                time.sleep(settle_s)
+                black_rgb, black_meta = _capture_stable(stream, frames, max_motion)
+                if float(black_rgb.mean()) > 25.0:
+                    raise EmpressError(
+                        f"Black capture mean too bright ({black_rgb.mean():.1f}); check canvas settle / ambient light"
+                    )
+                _save_u16_png(out_dir / "black.png", black_rgb)
+
+                loc_meta = None
+                if args.map:
+                    mapping = read_json(args.map)
+                else:
+                    canvas.show(loc_p)
+                    time.sleep(settle_s)
+                    loc_rgb, loc_meta = _capture_stable(stream, frames, max_motion)
+                    _save_u16_png(out_dir / "locator.png", loc_rgb)
+                    mapping = register_locator(loc_rgb, pat_json, black_rgb=black_rgb)
+                    atomic_write_json(out_dir / "map.json", mapping)
+
+                canvas.show(gray_p)
+                time.sleep(settle_s)
+                rgb, gray_meta = _capture_stable(stream, frames, max_motion)
+                if float(rgb.mean()) < 25.0:
+                    raise EmpressError(
+                        f"Gray capture mean too dark ({rgb.mean():.1f}); check HELIOS HDMI input and HDCP"
+                    )
+                _save_u16_png(out_dir / "gray_defocus.png", rgb)
+                Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).save(out_dir / "gray_preview.png")
+
+                sharp_rgb = None
+                sharp_map = None
+                sharp_meta = None
+                if args.sharp_focus_abs is not None:
+                    uvc.set("focus-abs", int(args.sharp_focus_abs), settle_seconds=0.8)
+                    sharp_rgb, sharp_meta = _capture_stable(stream, frames, max_motion)
+                    sharp_map = mapping
+                    _save_u16_png(out_dir / "gray_sharp.png", sharp_rgb)
+                    uvc.set("focus-abs", base_focus, settle_seconds=0.8)
+
+                atomic_write_json(
+                    out_dir / "capture-meta.json",
+                    {
+                        "focus_defocus": base_focus,
+                        "focus_sharp": int(args.sharp_focus_abs) if args.sharp_focus_abs is not None else None,
+                        "black_mean": float(black_rgb.mean()),
+                        "gray_mean": float(rgb.mean()),
+                        "sharp_mean": float(sharp_rgb.mean()) if sharp_rgb is not None else None,
+                        "motion_max": {
+                            "black": black_meta.get("motion_max_fraction"),
+                            "locator": loc_meta.get("motion_max_fraction") if loc_meta else None,
+                            "gray_defocus": gray_meta.get("motion_max_fraction"),
+                            "gray_sharp": sharp_meta.get("motion_max_fraction") if sharp_meta else None,
+                        },
+                    },
+                )
+    else:
+        if not args.image or not args.map:
+            raise EmpressError("Offline inspect-seams requires --image and --map (or pass --live)")
+        rgb = _load_image(args.image)
+        mapping = read_json(args.map)
+        black_rgb = _load_image(args.black_image) if args.black_image else None
+        sharp_rgb = _load_image(args.sharp_image) if args.sharp_image else None
+        sharp_map = read_json(args.sharp_map) if args.sharp_map else (mapping if sharp_rgb is not None else None)
+
+    scorer = DenseUniformScorer(
+        mapping,
+        layout,
+        core_half=float(args.core_half),
+        flank_lo=float(args.flank_lo),
+        flank_hi=float(args.flank_hi),
+        blur_sigma_wall=float(args.blur_sigma),
+        region=region,
+    )
+    eye_res = scorer.score(
+        rgb,
+        black_rgb=black_rgb,
+        tone_lut=tone_lut,
+        target_contrast=float(args.target_contrast),
+        deadband=float(args.deadband),
+    )
+    geo_res = (
+        measure_vertical_geometry(sharp_rgb, sharp_map, layout, region=region)
+        if (sharp_rgb is not None and sharp_map is not None)
+        else None
+    )
+    inspection = merge_eye_and_geometry(eye_res, geo_res)
+    if args.output_json:
+        atomic_write_json(args.output_json, inspection)
+
+    overlay_path = Path(args.wall_overlay) if args.wall_overlay else None
+    if overlay_path or args.show_overlay:
+        overlay_img = render_wall_overlay(
+            layout,
+            inspection,
+            bg_level=int(args.bg_level),
+            single_seam_id=args.seam,
+            ticker_text=ticker_text,
+        )
+        if overlay_path is None:
+            overlay_path = Path(args.session or ".") / "inspect" / "wall-overlay.png"
+        overlay_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(overlay_img).save(overlay_path)
+        if args.show_overlay:
+            _require_live(args)
+            cfg = read_json(args.config)
+            with HeliosClient.from_config(cfg) as client:
+                build_canvas_transport(cfg, helios_client=client).show(overlay_path)
+
+    counts = {"too_bright": 0, "too_dark": 0, "flat": 0}
+    for rec in inspection["seams"].values():
+        if rec.get("valid") and rec.get("verdict") in counts:
+            counts[rec["verdict"]] += 1
+    _emit(
+        {
+            "output_json": str(args.output_json) if args.output_json else None,
+            "wall_overlay": str(overlay_path) if overlay_path else None,
+            "covered_count": inspection["covered_count"],
+            "valid_count": inspection["valid_count"],
+            "eye_rms": inspection["eye_rms"],
+            "verdicts": counts,
+            "geometry_summary": inspection["geometry_summary"],
+        }
+    )
+
+
+def cmd_show_overlay(args: argparse.Namespace) -> None:
+    _require_live(args)
+    cfg = read_json(args.config)
+    base_rgb = np.clip(_load_image(args.image), 0, 255).astype(np.uint8)
+    tmp_dir = Path(args.image).parent
+    tmp_frame = tmp_dir / ".live-ticker-frame.png"
+    tmp_stage = tmp_dir / ".live-ticker-frame.tmp.png"
+    with HeliosClient.from_config(cfg) as client:
+        canvas = build_canvas_transport(cfg, helios_client=client)
+        if args.no_ticker:
+            canvas.show(args.image)
+            _emit({"displayed": str(args.image), "animated": False})
+            return
+        started = time.monotonic()
+        offset = 0
+        interval = 1.0 / max(float(args.fps), 0.5)
+        frames_sent = 0
+        try:
+            while True:
+                frame = render_ticker_frame(base_rgb, ticker_text=args.ticker, offset_px=offset)
+                Image.fromarray(frame).save(tmp_stage, format="PNG", compress_level=1)
+                os.replace(tmp_stage, tmp_frame)
+                canvas.show(tmp_frame)
+                frames_sent += 1
+                offset += int(args.speed_px)
+                if args.seconds > 0 and (time.monotonic() - started) >= float(args.seconds):
+                    break
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            pass
+    _emit({"displayed": str(args.image), "animated": True, "frames_sent": frames_sent})
+
+
+def cmd_step_uniform(args: argparse.Namespace) -> None:
+    layout = normalize_layout(read_json(args.layout))
+    inspection = read_json(args.inspection)
+    current_patch = read_json(args.current_patch)
+    state = read_json(args.state_json) if (args.state_json and Path(args.state_json).exists()) else None
+    next_state, next_patch, rows = UniformStepper.propose_step(
+        state,
+        inspection,
+        current_patch,
+        layout,
+        initial_step=float(args.initial_step),
+        min_step=float(args.min_step),
+        bound=float(args.bound),
+    )
+    atomic_write_json(args.output_patch, next_patch)
+    if args.state_json:
+        atomic_write_json(args.state_json, next_state)
+
+    if args.print_table:
+        print(f"pass={next_state['pass_index']} active_seams={len(rows)}", flush=True)
+        print(f"{'seam':>5s} {'ax':>2s} {'eye%':>7s} {'geo%':>7s} {'agr':>8s} {'verdict':>10s} {'old':>7s} {'new':>7s} {'delta':>7s} {'step':>7s}  note")
+        for r in rows:
+            gs = f"{r['geo_pct']:+6.1f}%" if r["geo_pct"] is not None else "    n/a"
+            print(
+                f"{r['seam_id']:>5s} {r['axis']:>2s} {r['eye_pct']:+6.2f}% {gs:>7s} {r['agreement']:>8s} "
+                f"{r['verdict']:>10s} {r['old']:+7.4f} {r['new']:+7.4f} {r['delta']:+7.4f} {r['step_size']:7.5f}  {r['note']}"
+            )
+
+    applied = False
+    if args.apply:
+        _require_live(args)
+        if not args.config or not args.session:
+            raise EmpressError("--apply requires --config, --session, and --live")
+        cfg = read_json(args.config)
+        session = Session(args.session)
+        with HeliosClient.from_config(cfg) as client:
+            apply_patch(
+                session,
+                client,
+                layout,
+                next_patch,
+                endpoint_bound=float(args.bound),
+                live=True,
+                settle_seconds=float(cfg["control"].get("settle_seconds", 0.6)),
+            )
+        applied = True
+
+    _emit(
+        {
+            "pass_index": next_state["pass_index"],
+            "seams_stepped": sum(1 for r in rows if abs(r["delta"]) > 1e-7),
+            "seams_held": sum(1 for r in rows if abs(r["delta"]) <= 1e-7),
+            "output_patch": str(args.output_patch),
+            "applied": applied,
+        }
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="empress", description="Empress LED wall seam correction CLI")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -500,6 +818,72 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output-dir", required=True)
     p.add_argument("--live", action="store_true")
     p.set_defaults(func=cmd_probe_ldm)
+
+    p = sub.add_parser("fit-tone-lut", help="Fit piecewise-linear camera->LED tone curve LUT from gray ramp captures")
+    p.add_argument("--sample", action="append", required=True, help="GRAY:IMAGE_PATH (e.g. 0:black.png)")
+    p.add_argument("--gamma", type=float, default=2.2)
+    p.add_argument("--output", required=True)
+    p.set_defaults(func=cmd_fit_tone_lut)
+
+    p = sub.add_parser("inspect-seams", help="Score uniform seams (+ optional vertical geometry) and render wall overlay")
+    p.add_argument("--layout", required=True)
+    p.add_argument("--image", help="Offline flat gray capture image")
+    p.add_argument("--map", help="Registration map JSON")
+    p.add_argument("--black-image")
+    p.add_argument("--sharp-image", help="Optional sharp zoomed capture for vertical emitter-gap geometry")
+    p.add_argument("--sharp-map", help="Optional registration map for sharp-image (defaults to --map)")
+    p.add_argument("--tone-lut", help="Tone LUT JSON from fit-tone-lut")
+    p.add_argument("--region", help="Wall pixel bbox filter: x0,y0,x1,y1")
+    p.add_argument("--seam", help="Single seam ID to box out on the wall overlay")
+    p.add_argument("--target-contrast", type=float, default=0.0)
+    p.add_argument("--deadband", type=float, default=0.0025)
+    p.add_argument("--core-half", type=float, default=2.5)
+    p.add_argument("--flank-lo", type=float, default=8.0)
+    p.add_argument("--flank-hi", type=float, default=16.0)
+    p.add_argument("--blur-sigma", type=float, default=0.0)
+    p.add_argument("--bg-level", type=int, default=140)
+    p.add_argument("--ticker", default=DEFAULT_TICKER_TEXT)
+    p.add_argument("--no-ticker", action="store_true")
+    p.add_argument("--output-json")
+    p.add_argument("--wall-overlay")
+    p.add_argument("--show-overlay", action="store_true", help="Display rendered overlay on wall after measuring (requires --live)")
+    p.add_argument("--config")
+    p.add_argument("--session")
+    p.add_argument("--black-pattern")
+    p.add_argument("--locator-pattern")
+    p.add_argument("--gray-pattern")
+    p.add_argument("--pattern-json")
+    p.add_argument("--defocus-abs", type=int, default=None)
+    p.add_argument("--sharp-focus-abs", type=int, default=None)
+    p.add_argument("--live", action="store_true")
+    p.set_defaults(func=cmd_inspect_seams)
+
+    p = sub.add_parser("show-overlay", help="Display diagnostic overlay on wall with animated bottom ticker")
+    p.add_argument("--config", required=True)
+    p.add_argument("--image", required=True)
+    p.add_argument("--ticker", default=DEFAULT_TICKER_TEXT)
+    p.add_argument("--no-ticker", action="store_true")
+    p.add_argument("--fps", type=float, default=5.0)
+    p.add_argument("--speed-px", type=int, default=14)
+    p.add_argument("--seconds", type=float, default=0.0, help="0 = run until Ctrl-C")
+    p.add_argument("--live", action="store_true")
+    p.set_defaults(func=cmd_show_overlay)
+
+    p = sub.add_parser("step-uniform", help="Compute one binary-search uniform seam pass from inspect-seams output")
+    p.add_argument("--layout", required=True)
+    p.add_argument("--inspection", required=True)
+    p.add_argument("--current-patch", required=True)
+    p.add_argument("--state-json")
+    p.add_argument("--output-patch", required=True)
+    p.add_argument("--initial-step", type=float, default=0.03)
+    p.add_argument("--min-step", type=float, default=0.00375)
+    p.add_argument("--bound", type=float, default=0.25)
+    p.add_argument("--print-table", action="store_true")
+    p.add_argument("--apply", action="store_true", help="Apply proposed patch live to HELIOS (requires --live)")
+    p.add_argument("--config")
+    p.add_argument("--session")
+    p.add_argument("--live", action="store_true")
+    p.set_defaults(func=cmd_step_uniform)
 
     return ap
 

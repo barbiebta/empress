@@ -113,15 +113,19 @@ def get_seam_endpoints(patch: dict[str, Any], seam: dict[str, Any]) -> list[list
 def channel_definitions(
     layout: dict[str, Any],
     allow_horizontal_gradient: bool = False,
+    allow_vertical_gradient: bool = True,
 ) -> list[dict[str, Any]]:
     """Expand layout seams into scalar control channels.
 
-    Vertical seams have 2 channels (end=0 start/top, end=1 finish/bottom).
+    Vertical seams have 2 channels (end=0 start/top, end=1 finish/bottom) when allow_vertical_gradient=True.
     Horizontal seams have 1 channel (end=None constant) unless allow_horizontal_gradient=True.
     """
     defs: list[dict[str, Any]] = []
     for idx, seam in enumerate(layout["seams"]):
-        if seam["axis"] == "v" or allow_horizontal_gradient:
+        use_grad = (
+            allow_vertical_gradient if seam["axis"] == "v" else allow_horizontal_gradient
+        )
+        if use_grad:
             defs.append({"channel": len(defs), "seam_index": idx, "seam_id": seam["id"], "axis": seam["axis"], "end": 0})
             defs.append({"channel": len(defs), "seam_index": idx, "seam_id": seam["id"], "axis": seam["axis"], "end": 1})
         else:
@@ -133,6 +137,7 @@ def patch_to_channel_vector(
     patch: dict[str, Any],
     layout: dict[str, Any],
     allow_horizontal_gradient: bool = False,
+    allow_vertical_gradient: bool = True,
     tol: float = 2e-5,
 ) -> list[float]:
     """Read paired scalar channel positions from a full patch."""
@@ -143,11 +148,14 @@ def patch_to_channel_vector(
             raise EmpressError(f"Seam {seam['id']} does not have 2 edges")
         if abs(pairs[0][0] - pairs[1][0]) > tol or abs(pairs[0][1] - pairs[1][1]) > tol:
             raise EmpressError(f"Asymmetric manual seam fields on seam {seam['id']}: {pairs}")
-        if seam["axis"] == "v" or allow_horizontal_gradient:
+        use_grad = (
+            allow_vertical_gradient if seam["axis"] == "v" else allow_horizontal_gradient
+        )
+        if use_grad:
             vec.extend([float(pairs[0][0]), float(pairs[0][1])])
         else:
             if abs(pairs[0][0] - pairs[0][1]) > tol:
-                raise EmpressError(f"Unexpected horizontal gradient on seam {seam['id']}: {pairs[0]}")
+                raise EmpressError(f"Unexpected gradient on uniform seam {seam['id']}: {pairs[0]}")
             vec.append(float(pairs[0][0]))
     return vec
 
@@ -157,16 +165,24 @@ def channel_vector_to_patch(
     vector: list[float] | Any,
     layout: dict[str, Any],
     allow_horizontal_gradient: bool = False,
+    allow_vertical_gradient: bool = True,
 ) -> dict[str, Any]:
     """Apply a scalar channel vector onto a copy of base_patch."""
     vals = [float(v) for v in vector]
-    defs = channel_definitions(layout, allow_horizontal_gradient=allow_horizontal_gradient)
+    defs = channel_definitions(
+        layout,
+        allow_horizontal_gradient=allow_horizontal_gradient,
+        allow_vertical_gradient=allow_vertical_gradient,
+    )
     if len(vals) != len(defs):
         raise EmpressError(f"Expected {len(defs)} channels, got {len(vals)}")
     out = copy.deepcopy(base_patch)
     k = 0
     for seam in layout["seams"]:
-        if seam["axis"] == "v" or allow_horizontal_gradient:
+        use_grad = (
+            allow_vertical_gradient if seam["axis"] == "v" else allow_horizontal_gradient
+        )
+        if use_grad:
             start, end = vals[k], vals[k + 1]
             k += 2
         else:
